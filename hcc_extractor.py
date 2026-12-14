@@ -1,43 +1,75 @@
+import pandas as pd
 import re
 
-def is_negated(phrase: str, text: str) -> bool:
-    """
-    Checks for negation patterns (e.g., 'no diabetes', 'denies asthma').
-    Looks for negation words within 3 words before the phrase.
-    """
-    pattern = r"(no|denies|without)\s+(\w+\s*){0,3}" + re.escape(phrase)
-    return bool(re.search(pattern, text.lower()))
+# Load the cleaned ICD-HCC mapping file once
+df = pd.read_csv("icd_hcc_cleaned.csv")
+df.dropna(subset=["ICD-10-CM Codes", "HCC Code"], inplace=True)
 
-def extract_hcc_codes(clinical_note: str) -> list:
-    """
-    Extract matched phrases with HCC and ICD-10 codes.
-    """
-    text = clinical_note.lower()
-    matches = []
+# Function to expand ICD-10 ranges (e.g., C92.00–C92.02)
+def expand_icd_codes(code_string):
+    if not isinstance(code_string, str):
+        return []
+    expanded_codes = []
+    for part in code_string.split(","):
+        part = part.strip()
+        if "-" in part and not part.endswith("-"):
+            try:
+                prefix = re.match(r"([A-Z]\d+)", part).group(1)
+                start = part.split("-")[0].strip()
+                end = part.split("-")[1].strip()
+                if len(start) == len(end):
+                    expanded_codes.append(start)
+                    expanded_codes.append(end)
+                else:
+                    expanded_codes.append(part)  # fallback if non-numeric
+            except:
+                expanded_codes.append(part)
+        else:
+            expanded_codes.append(part)
+    return [code.strip().upper() for code in expanded_codes if code]
 
-    # Phrase → (HCC code, ICD-10 code)
-    hcc_full_dict = {
-        "diabetes mellitus": ("HCC18", "E11.9"),
-        "diabetes": ("HCC18", "E11.9"),
-        "chronic kidney disease": ("HCC134", "N18.9"),
-        "ckd": ("HCC134", "N18.9"),
-        "copd": ("HCC111", "J44.9"),
-        "congestive heart failure": ("HCC85", "I50.9"),
-        "chf": ("HCC85", "I50.9"),
-        "hypertension": ("HCC96", "I10"),
-        "asthma": ("HCC112", "J45.909"),
-        "stroke": ("HCC100", "I63.9"),
-        "depression": ("HCC77", "F32.9"),
-        "coronary artery disease": ("HCC96", "I25.10"),
-        "cad": ("HCC96", "I25.10"),
-        "alzheimer": ("HCC51", "G30.9")
-    }
+# Build lookup dictionary: ICD → (HCC, Description)
+icd_to_hcc = {}
+for _, row in df.iterrows():
+    icd_codes = expand_icd_codes(row["ICD-10-CM Codes"])
+    hcc_code = str(row["HCC Code"]).strip()
+    desc = str(row["HCC Category Description"]).strip()
+    for icd in icd_codes:
+        icd_to_hcc[icd] = (hcc_code, desc)
 
-    for phrase, (hcc_code, icd_code) in hcc_full_dict.items():
-        if phrase in text:
-            if not is_negated(phrase, text):
-                matches.append((phrase, hcc_code, icd_code))
+# Keywords to ICD mapping (for clinical text input)
+keyword_icd_map = {
+    "diabetes": "E11.9",
+    "type 2 diabetes": "E11.9",
+    "ckd": "N18.3",
+    "chronic kidney disease": "N18.3",
+    "copd": "J44.9",
+    "hiv": "B20",
+    "sepsis": "R65.20",
+    "leukemia": "C92.00",
+    "depression": "F32.9",
+}
 
-    return matches
+# Extraction function used in Streamlit
+def extract_hcc_codes(text):
+    found = []
 
+    # Try to find ICD-10 codes (alphanumeric codes like E11.9 or J44)
+    icd_codes = re.findall(r"[A-Z][0-9]{2}[A-Z0-9\.]{0,4}", text.upper())
 
+    # Add keyword-based ICDs
+    for keyword, icd in keyword_icd_map.items():
+        if re.search(rf"\b{keyword}\b", text.lower()):
+            icd_codes.append(icd)
+
+    # Deduplicate
+    icd_codes = list(set(icd_codes))
+
+    # Match to HCCs
+    for icd in icd_codes:
+        match = icd_to_hcc.get(icd)
+        if match:
+            hcc_code, desc = match
+            found.append((icd, hcc_code, desc))
+
+    return found
